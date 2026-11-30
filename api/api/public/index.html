@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Jarvis">
+<meta name="theme-color" content="#000000">
+<title>Jarvis</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font: 14px/1.4 system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; color: #7a3a3a;
+    -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+    background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+  #stage:focus-visible { outline: 1px solid #5a2a2a; outline-offset: -8px; }
+  #core { --s: 1; width: min(30vmin, 240px); height: min(30vmin, 240px); border-radius: 50%;
+    background: radial-gradient(circle at 50% 50%, #ffb0a0 0%, #ff2b2b 28%, #8a0b0b 70%, #1a0000 100%);
+    box-shadow: 0 0 60px 10px rgba(255,43,43,.55), 0 0 160px 40px rgba(255,43,43,.22);
+    transform: scale(var(--s)); transition: transform .12s ease-out, opacity .6s; opacity: .3; }
+  .ring { position: absolute; width: min(30vmin, 240px); height: min(30vmin, 240px); border-radius: 50%;
+    border: 1px solid #ff2b2b; opacity: 0; pointer-events: none; }
+  body[data-state="idle"] #core { opacity: .55; animation: breathe 4s ease-in-out infinite; }
+  body[data-state="listening"] #core { opacity: 1; animation: breathe 2.2s ease-in-out infinite; }
+  body[data-state="listening"] .ring { animation: ring 2.2s ease-out infinite; }
+  body[data-state="listening"] .ring.b { animation-delay: 1.1s; }
+  body[data-state="thinking"] #core { opacity: .9; animation: think .7s ease-in-out infinite; }
+  body[data-state="speaking"] #core { opacity: 1; }
+  body[data-state="speaking"] .ring { animation: ring 1.1s ease-out infinite; }
+  body[data-state="speaking"] .ring.b { animation-delay: .55s; }
+  @keyframes breathe { 0%,100% { transform: scale(.92); } 50% { transform: scale(1.12); } }
+  @keyframes think { 0%,100% { transform: scale(.85); } 50% { transform: scale(1); } }
+  @keyframes ring { from { opacity: .7; transform: scale(1); } to { opacity: 0; transform: scale(2.6); } }
+  @media (prefers-reduced-motion: reduce) { #core, .ring { animation: none !important; } }
+  #status { position: absolute; left: 0; right: 0; bottom: max(24px, env(safe-area-inset-bottom)); text-align: center;
+    color: #5a2a2a; font-size: .8rem; letter-spacing: .18em; text-transform: uppercase; padding: 0 16px; }
+</style>
+</head>
+<body data-state="off">
+<button id="stage" type="button" aria-label="Jarvis starten oder beenden">
+  <span class="ring a"></span><span class="ring b"></span>
+  <span id="core"></span>
+  <span id="status" role="status">Tippen zum Starten</span>
+</button>
+<audio id="player" playsinline></audio>
+<script>
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const stage = document.getElementById('stage'), statusEl = document.getElementById('status');
+const core = document.getElementById('core'), player = document.getElementById('player');
+const messages = [];
+let active = false, busy = false, rec = null, analyser = null, raf = 0, audioCtx = null, srcNode = null;
+
+function setState(s, label) { document.body.dataset.state = s; statusEl.textContent = label || ''; }
+function code() {
+  let c = ''; try { c = localStorage.getItem('jarvis-code') || ''; } catch (e) {}
+  return c;
+}
+async function api(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-jarvis-code': code() }, body: JSON.stringify(body) });
+  if (r.status === 401) { try { localStorage.removeItem('jarvis-code'); } catch (e) {} throw new Error('code'); }
+  if (!r.ok) throw new Error('api ' + r.status);
+  return r;
+}
+
+// Audio auf iOS: muss durch eine Berührung freigeschaltet werden
+const SILENT = 'data:audio/mpeg;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQxAADB8AhSmxhIIEVCSiJrDCQBTcu3UrAEwh4mMdPDLTbdHB8GgMUuIZc2gD9h8H4fxzIaLaUcOAAXQAA3CGJi2vm4iMA';
+function unlockAudio() {
+  try { player.src = SILENT; player.play().catch(() => {}); } catch (e) {}
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (!srcNode) {
+      srcNode = audioCtx.createMediaElementSource(player);
+      analyser = audioCtx.createAnalyser(); analyser.fftSize = 256;
+      srcNode.connect(analyser); analyser.connect(audioCtx.destination);
+    }
+  } catch (e) { analyser = null; }
+}
+function pulseLoop() {
+  cancelAnimationFrame(raf);
+  const data = analyser ? new Uint8Array(analyser.frequencyBinCount) : null;
+  const tick = () => {
+    if (document.body.dataset.state !== 'speaking') { core.style.removeProperty('--s'); return; }
+    let level = 0;
+    if (data) { analyser.getByteFrequencyData(data); level = data.reduce((a, b) => a + b, 0) / data.length / 255; }
+    else level = Math.random() * 0.4;
+    core.style.setProperty('--s', (0.95 + Math.min(level * 1.8, 0.7)).toFixed(3));
+    raf = requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function speak(text) {
+  return new Promise(async resolve => {
+    try {
+      const r = await api('/api/speak', { text });
+      const url = URL.createObjectURL(await r.blob());
+      player.src = url;
+      player.onended = player.onerror = () => { URL.revokeObjectURL(url); resolve(); };
+      setState('speaking', '');
+      await player.play();
+      pulseLoop();
+    } catch (e) {
+      // Fallback: iPad-Stimme, falls ElevenLabs nicht erreichbar ist
+      try {
+        const u = new SpeechSynthesisUtterance(text); u.lang = 'de-DE';
+        u.onstart = () => { setState('speaking', ''); pulseLoop(); };
+        u.onend = u.onerror = () => resolve();
+        speechSynthesis.speak(u);
+      } catch (e2) { resolve(); }
+    }
+  });
+}
+
+async function handle(text) {
+  busy = true; setState('thinking', '');
+  messages.push({ role: 'user', content: text });
+  let answer = '';
+  try {
+    const r = await api('/api/chat', { messages });
+    answer = (await r.json()).text || '';
+    if (answer) messages.push({ role: 'assistant', content: answer });
+  } catch (e) {
+    answer = e.message === 'code' ? 'Der Zugangscode war falsch, Sir.' : 'Verzeihung, Sir. Die Verbindung ist gestört.';
+    if (e.message === 'code') { end(); setState('off', 'Zugangscode falsch'); busy = false; return; }
+  }
+  await speak(answer);
+  busy = false;
+  if (active) listen(); else setState('off', 'Tippen zum Starten');
+}
+
+function listen() {
+  if (!active || busy) return;
+  try {
+    rec = new SR();
+    rec.lang = 'de-DE'; rec.interimResults = false; rec.continuous = false;
+    let got = '';
+    rec.onstart = () => setState('listening', '');
+    rec.onresult = ev => { got = Array.from(ev.results).map(r => r[0].transcript).join(' ').trim(); };
+    rec.onerror = ev => {
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        end(); setState('off', 'Mikrofon nicht erlaubt. Siehe Einstellungen für Safari.');
+      }
+    };
+    rec.onend = () => {
+      if (!active) return;
+      if (got) handle(got); else setTimeout(listen, 300); // Stille: weiterhören
+    };
+    rec.start();
+  } catch (e) { setState('idle', 'Tippen zum Sprechen'); }
+}
+
+function begin() {
+  if (!SR) { setState('off', 'Spracheingabe fehlt. Bitte Safari verwenden.'); return; }
+  if (!code()) {
+    const c = window.prompt('Zugangscode');
+    if (!c) return;
+    try { localStorage.setItem('jarvis-code', c); } catch (e) {}
+  }
+  unlockAudio();
+  active = true;
+  try { if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen(); } catch (e) {}
+  try { if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {}); } catch (e) {}
+  setState('idle', '');
+  listen();
+}
+function end() {
+  active = false;
+  try { rec && rec.abort(); } catch (e) {}
+  try { player.pause(); speechSynthesis.cancel(); } catch (e) {}
+  setState('off', 'Tippen zum Starten');
+}
+stage.addEventListener('click', () => {
+  if (!active) { begin(); return; }
+  if (document.body.dataset.state === 'idle' && !busy) { listen(); return; }
+  end();
+});
+</script>
+</body>
+</html>
